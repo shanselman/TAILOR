@@ -22,7 +22,7 @@ class StitchConfig:
     debug_dir: Path | None = None
     crop_anchor: str = "center"  # center | top
     downscale: float = 0.5
-    min_dy: int = 100
+    min_dy: int = 20
     max_dy_ratio: float = 0.9
     max_dx: int = 0
     ncc_threshold: float = 0.5
@@ -31,10 +31,12 @@ class StitchConfig:
     static_top_similarity: float = 0.93
     scrollbar_width: int = 24
     high_confidence_crop: float = 0.6
-    feather: int = 24
+    feather: int = 8
     stabilize_dx_confidence: float = 0.5
     stabilize_dx_reference_confidence: float = 0.65
     stabilize_dx_delta: int = 6
+    dedupe_max_dy: int = 40
+    dedupe_similarity: float = 0.992
 
 
 @dataclass
@@ -249,6 +251,114 @@ def _build_match_mask(images: Sequence[np.ndarray], config: StitchConfig) -> tup
         "scrollbar_strip_px": min(config.scrollbar_width, max(1, w // 6)),
     }
     return mask, metadata
+
+
+def _best_small_shift_similarity(
+    gray_a: np.ndarray,
+    gray_b: np.ndarray,
+    mask: np.ndarray,
+    *,
+    max_dy: int,
+    max_dx: int,
+) -> tuple[int, int, float] | None:
+    h, w = gray_a.shape
+    max_dy = int(max(0, min(max_dy, h - 2)))
+    max_dx = int(max(0, min(max_dx, min(8, w // 4))))
+    min_pixels = max(2000, int(h * w * 0.12))
+
+    best_diff: float | None = None
+    best_dx = 0
+    best_dy = 0
+    for dy in range(0, max_dy + 1):
+        overlap_h = h - dy
+        if overlap_h <= 1:
+            continue
+        for dx in range(-max_dx, max_dx + 1):
+            x0_a = max(0, dx)
+            x1_a = min(w, w + dx)
+            if x1_a <= x0_a:
+                continue
+            x0_b = max(0, -dx)
+            x1_b = x0_b + (x1_a - x0_a)
+            if dy == 0:
+                patch_a = gray_a[:, x0_a:x1_a]
+                patch_b = gray_b[:, x0_b:x1_b]
+                valid = (mask[:, x0_a:x1_a] > 0) & (mask[:, x0_b:x1_b] > 0)
+            else:
+                patch_a = gray_a[dy:h, x0_a:x1_a]
+                patch_b = gray_b[0:overlap_h, x0_b:x1_b]
+                valid = (mask[dy:h, x0_a:x1_a] > 0) & (mask[0:overlap_h, x0_b:x1_b] > 0)
+
+            count = int(np.count_nonzero(valid))
+            if count < min_pixels:
+                continue
+            diff = (
+                float(np.mean(np.abs(patch_a[valid].astype(np.float32) - patch_b[valid].astype(np.float32)))) / 255.0
+            )
+            if best_diff is None or diff < best_diff:
+                best_diff = diff
+                best_dx = dx
+                best_dy = dy
+
+    if best_diff is None:
+        return None
+    return best_dx, best_dy, float(1.0 - best_diff)
+
+
+def _collapse_duplicate_frames(
+    files: Sequence[Path],
+    images: Sequence[np.ndarray],
+    mask: np.ndarray,
+    config: StitchConfig,
+) -> tuple[list[Path], list[np.ndarray], dict[str, Any]]:
+    if not files:
+        return [], [], {"enabled": True, "source_count": 0, "kept_count": 0, "dropped_count": 0}
+
+    grays = [cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) for image in images]
+    keep = [True] * len(images)
+    dropped_indices: list[int] = []
+    dedupe_max_dx = 2 if config.max_dx <= 0 else min(4, config.max_dx)
+
+    for idx in range(len(images) - 1):
+        estimate = _best_small_shift_similarity(
+            grays[idx],
+            grays[idx + 1],
+            mask,
+            max_dy=config.dedupe_max_dy,
+            max_dx=dedupe_max_dx,
+        )
+        if estimate is None:
+            continue
+        _, dy, similarity = estimate
+        tiny_dy = max(2, config.dedupe_max_dy // 5)
+        small_dy = max(4, config.dedupe_max_dy // 2)
+        if dy <= tiny_dy:
+            threshold = max(0.95, config.dedupe_similarity - 0.02)
+        elif dy <= small_dy:
+            threshold = max(0.96, config.dedupe_similarity - 0.01)
+        else:
+            threshold = config.dedupe_similarity
+        if dy <= config.dedupe_max_dy and similarity >= threshold:
+            keep[idx] = False
+            dropped_indices.append(idx)
+
+    kept_indices = [idx for idx, should_keep in enumerate(keep) if should_keep]
+    if not kept_indices:
+        kept_indices = [len(images) - 1]
+
+    kept_files = [files[idx] for idx in kept_indices]
+    kept_images = [images[idx] for idx in kept_indices]
+    metadata: dict[str, Any] = {
+        "enabled": True,
+        "source_count": len(files),
+        "kept_count": len(kept_files),
+        "dropped_count": len(dropped_indices),
+        "max_dy_px": int(config.dedupe_max_dy),
+        "similarity_threshold": float(config.dedupe_similarity),
+        "dropped_indices": dropped_indices,
+        "dropped_files": [files[idx].name for idx in dropped_indices],
+    }
+    return kept_files, kept_images, metadata
 
 
 def _gradient(gray: np.ndarray) -> np.ndarray:
@@ -781,8 +891,9 @@ def _json_dump(path: Path, payload: dict[str, Any]) -> None:
 
 
 def stitch(config: StitchConfig) -> dict[str, Any]:
-    files, images, static_top_crop = _prepare_images(config)
+    source_files, images, static_top_crop = _prepare_images(config)
     mask, mask_meta = _build_match_mask(images, config)
+    files, images, dedupe_meta = _collapse_duplicate_frames(source_files, images, mask, config)
     offsets: list[PairOffset] = []
     for idx in range(len(images) - 1):
         offset = _align_pair(images[idx], images[idx + 1], mask, config, idx)
@@ -800,11 +911,13 @@ def stitch(config: StitchConfig) -> dict[str, Any]:
 
     _write_image(config.output_path, stitched)
     payload: dict[str, Any] = {
+        "source_files": [path.name for path in source_files],
         "input_files": [path.name for path in files],
         "normalized_width": int(images[0].shape[1]),
         "normalized_height": int(images[0].shape[0]),
         "static_top_crop_px": int(static_top_crop),
         "mask": mask_meta,
+        "dedupe": dedupe_meta,
         "composition": {"footer_trim_px": footer_trim_px},
         "pairs": [offset.to_json() for offset in offsets],
         "placements": [{"index": i, "x": int(x), "y": int(y)} for i, (x, y) in enumerate(placements)],

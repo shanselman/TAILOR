@@ -41,7 +41,11 @@ class CLITests(unittest.TestCase):
         parser = build_parser()
         args = parser.parse_args(["."])
         self.assertEqual(args.max_dx, 0)
+        self.assertEqual(args.min_dy, 20)
         self.assertAlmostEqual(args.downscale, 0.5)
+        self.assertEqual(args.feather, 8)
+        self.assertEqual(args.dedupe_max_dy, 40)
+        self.assertAlmostEqual(args.dedupe_similarity, 0.992)
 
 
 class InputValidationTests(unittest.TestCase):
@@ -96,6 +100,103 @@ class FormatSupportTests(unittest.TestCase):
             )
             self.assertEqual(len(result["pairs"]), 2)
             self.assertEqual(result["input_files"], ["grabbed_0001.bmp", "grabbed_0002.bmp", "grabbed_0003.bmp"])
+
+
+class DuplicateHandlingTests(unittest.TestCase):
+    def test_duplicate_run_keeps_last_frame(self) -> None:
+        rng = np.random.default_rng(123)
+        width = 200
+        frame_h = 360
+        total_h = 1700
+        base = rng.integers(0, 255, size=(total_h, width, 3), dtype=np.uint8)
+        positions = [0, 4, 8, 260]
+
+        with tempfile.TemporaryDirectory() as temp_dir_raw:
+            temp_dir = Path(temp_dir_raw)
+            for idx, pos in enumerate(positions):
+                _write_image(temp_dir / f"shot_{idx+1:03d}.png", base[pos : pos + frame_h, :, :].copy())
+
+            result = stitch(
+                StitchConfig(
+                    input_dir=temp_dir,
+                    output_path=temp_dir / "stitched.png",
+                    offsets_path=temp_dir / "offsets.json",
+                    min_dy=60,
+                    max_dy_ratio=0.95,
+                    dedupe_max_dy=20,
+                    dedupe_similarity=0.992,
+                    sticky_similarity=1.1,
+                    static_top_similarity=1.1,
+                )
+            )
+            self.assertEqual(result["input_files"], ["shot_003.png", "shot_004.png"])
+            self.assertEqual(result["dedupe"]["dropped_files"], ["shot_001.png", "shot_002.png"])
+            self.assertEqual(len(result["pairs"]), 1)
+            self.assertGreater(result["pairs"][0]["dy"], 100)
+
+    def test_all_duplicates_can_collapse_to_single_frame(self) -> None:
+        rng = np.random.default_rng(456)
+        width = 180
+        frame_h = 300
+        total_h = 1200
+        base = rng.integers(0, 255, size=(total_h, width, 3), dtype=np.uint8)
+        positions = [0, 2, 4]
+
+        with tempfile.TemporaryDirectory() as temp_dir_raw:
+            temp_dir = Path(temp_dir_raw)
+            for idx, pos in enumerate(positions):
+                _write_image(temp_dir / f"shot_{idx+1:03d}.png", base[pos : pos + frame_h, :, :].copy())
+
+            output = temp_dir / "stitched.png"
+            result = stitch(
+                StitchConfig(
+                    input_dir=temp_dir,
+                    output_path=output,
+                    offsets_path=temp_dir / "offsets.json",
+                    dedupe_max_dy=12,
+                    dedupe_similarity=0.995,
+                    sticky_similarity=1.1,
+                    static_top_similarity=1.1,
+                )
+            )
+            self.assertTrue(output.exists())
+            self.assertEqual(len(result["input_files"]), 1)
+            self.assertEqual(len(result["pairs"]), 0)
+            self.assertEqual(result["dedupe"]["dropped_count"], 2)
+
+    def test_tiny_shift_duplicate_uses_relaxed_similarity_threshold(self) -> None:
+        rng = np.random.default_rng(777)
+        width = 190
+        frame_h = 320
+        total_h = 1400
+        base = rng.integers(0, 255, size=(total_h, width, 3), dtype=np.uint8)
+        positions = [0, 2, 250]
+
+        with tempfile.TemporaryDirectory() as temp_dir_raw:
+            temp_dir = Path(temp_dir_raw)
+            shot0 = base[positions[0] : positions[0] + frame_h, :, :].copy()
+            shot1 = base[positions[1] : positions[1] + frame_h, :, :].copy()
+            shot1 = np.clip(shot1.astype(np.int16) + 3, 0, 255).astype(np.uint8)
+            shot2 = base[positions[2] : positions[2] + frame_h, :, :].copy()
+            _write_image(temp_dir / "shot_001.png", shot0)
+            _write_image(temp_dir / "shot_002.png", shot1)
+            _write_image(temp_dir / "shot_003.png", shot2)
+
+            result = stitch(
+                StitchConfig(
+                    input_dir=temp_dir,
+                    output_path=temp_dir / "stitched.png",
+                    offsets_path=temp_dir / "offsets.json",
+                    min_dy=40,
+                    max_dy_ratio=0.95,
+                    dedupe_max_dy=20,
+                    dedupe_similarity=0.992,
+                    sticky_similarity=1.1,
+                    static_top_similarity=1.1,
+                )
+            )
+            self.assertIn("shot_001.png", result["dedupe"]["dropped_files"])
+            self.assertEqual(result["input_files"], ["shot_002.png", "shot_003.png"])
 
 
 class StitchPipelineTests(unittest.TestCase):

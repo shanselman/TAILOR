@@ -41,7 +41,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=0.5,
         help="Downscale factor for coarse alignment (0.2-1.0).",
     )
-    parser.add_argument("--min-dy", type=int, default=100, help="Minimum plausible vertical shift in pixels.")
+    parser.add_argument("--min-dy", type=int, default=20, help="Minimum plausible vertical shift in pixels.")
     parser.add_argument(
         "--max-dy-ratio",
         type=float,
@@ -80,7 +80,19 @@ def build_parser() -> argparse.ArgumentParser:
         default=0.6,
         help="Confidence threshold to crop full overlap instead of feathering.",
     )
-    parser.add_argument("--feather", type=int, default=24, help="Feather rows when blending uncertain seams.")
+    parser.add_argument("--feather", type=int, default=8, help="Feather rows when blending uncertain seams.")
+    parser.add_argument(
+        "--dedupe-max-dy",
+        type=int,
+        default=40,
+        help="Treat adjacent frames as duplicates when best dy is <= this value and similarity is high.",
+    )
+    parser.add_argument(
+        "--dedupe-similarity",
+        type=float,
+        default=0.992,
+        help="Similarity threshold for duplicate-frame collapsing.",
+    )
     return parser
 
 
@@ -104,6 +116,8 @@ def main(argv: list[str] | None = None) -> int:
         scrollbar_width=args.scrollbar_width,
         high_confidence_crop=args.high_confidence_crop,
         feather=args.feather,
+        dedupe_max_dy=args.dedupe_max_dy,
+        dedupe_similarity=args.dedupe_similarity,
     )
     try:
         result = stitch(config)
@@ -113,6 +127,9 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Offsets JSON:   {config.offsets_path}")
     if config.debug_dir is not None:
         print(f"Debug folder:   {config.debug_dir}")
+    dedupe = result.get("dedupe", {})
+    if dedupe:
+        print(f"Frames kept:    {dedupe.get('kept_count', 0)}/{dedupe.get('source_count', 0)}")
     print(f"Pairs aligned:  {len(result.get('pairs', []))}")
     return 0
 
