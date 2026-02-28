@@ -1,6 +1,6 @@
 # Vertical Scroll Screenshot Stitcher
 
-Stitches PNG/JPEG screenshots captured while scrolling into one vertical panorama.
+Stitches PNG/JPEG/BMP screenshots captured while scrolling into one vertical panorama.
 
 ## Install
 

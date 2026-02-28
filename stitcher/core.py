@@ -11,7 +11,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
-IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg"}
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp"}
 
 
 @dataclass
@@ -199,7 +199,7 @@ def _prepare_images(config: StitchConfig) -> tuple[list[Path], list[np.ndarray],
         if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS and p.resolve() != output_path
     ]
     if len(files) < 2:
-        raise ValueError("Need at least 2 PNG/JPEG files.")
+        raise ValueError("Need at least 2 PNG/JPEG/BMP files.")
     ordered = sort_image_paths(files)
     images = [_to_bgr(_read_image(path)) for path in ordered]
     target_w = min(img.shape[1] for img in images)

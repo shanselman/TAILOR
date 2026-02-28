@@ -8,9 +8,9 @@ from .core import StitchConfig, stitch
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Stitch vertically scrolled PNG/JPEG screenshots into one panorama."
+        description="Stitch vertically scrolled PNG/JPEG/BMP screenshots into one panorama."
     )
-    parser.add_argument("input_dir", type=Path, help="Folder containing PNG/JPEG screenshots.")
+    parser.add_argument("input_dir", type=Path, help="Folder containing PNG/JPEG/BMP screenshots.")
     parser.add_argument(
         "--output",
         type=Path,
