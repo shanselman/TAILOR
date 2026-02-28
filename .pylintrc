@@ -1,0 +1,19 @@
+[MAIN]
+extension-pkg-allow-list=cv2
+ignore=debug
+
+[MESSAGES CONTROL]
+disable=
+    broad-exception-caught,
+    line-too-long,
+    missing-class-docstring,
+    missing-function-docstring,
+    missing-module-docstring,
+    too-many-arguments,
+    too-many-instance-attributes,
+    too-many-locals,
+    too-many-positional-arguments,
+    too-many-statements
+
+[TYPECHECK]
+generated-members=cv2.*

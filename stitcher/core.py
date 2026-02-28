@@ -5,7 +5,7 @@ import re
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Sequence
 
 import cv2
 import numpy as np
@@ -263,7 +263,7 @@ def _best_small_shift_similarity(
 ) -> tuple[int, int, float] | None:
     h, w = gray_a.shape
     max_dy = int(max(0, min(max_dy, h - 2)))
-    max_dx = int(max(0, min(max_dx, min(8, w // 4))))
+    max_dx = int(max(0, min(max_dx, 8, w // 4)))
     min_pixels = max(2000, int(h * w * 0.12))
 
     best_diff: float | None = None
@@ -537,9 +537,9 @@ def _orb_seed(
         return None
     dx = int(round(float(transform[0, 2])))
     dy = int(round(float(transform[1, 2])))
-    if not (-2 * max_dx <= dx <= 2 * max_dx):
+    if not -2 * max_dx <= dx <= 2 * max_dx:
         return None
-    if not (min_dy <= dy <= max_dy):
+    if not min_dy <= dy <= max_dy:
         return None
     inlier_ratio = float(np.count_nonzero(inliers)) / float(len(good))
     return dx, dy, inlier_ratio
@@ -927,4 +927,3 @@ def stitch(config: StitchConfig) -> dict[str, Any]:
     if config.debug_dir is not None:
         _write_debug(config.debug_dir, mask, images, offsets, placements, stitched, seams)
     return payload
-
