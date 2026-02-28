@@ -1,3 +1,14 @@
+"""Core stitching pipeline for vertical screenshot panoramas.
+
+This module implements the full flow:
+1) load/sort/normalize source images,
+2) detect static UI regions and build masks,
+3) collapse duplicate/near-duplicate captures,
+4) align adjacent frames,
+5) compose final panorama,
+6) emit stitched output + alignment metadata/debug artifacts.
+"""
+
 from __future__ import annotations
 
 import json
@@ -14,8 +25,13 @@ from PIL import Image
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp"}
 
 
+# ---------------------------------------------------------------------------
+# Public configuration/result records
+# ---------------------------------------------------------------------------
 @dataclass
 class StitchConfig:
+    """Runtime tuning knobs for ingestion, matching, dedupe, and composition."""
+
     input_dir: Path
     output_path: Path
     offsets_path: Path
@@ -41,6 +57,8 @@ class StitchConfig:
 
 @dataclass
 class PairOffset:
+    """Alignment result for one adjacent frame pair."""
+
     pair: int
     dx: int
     dy: int
@@ -49,14 +67,20 @@ class PairOffset:
     score: float
 
     def to_json(self) -> dict[str, Any]:
+        """Convert offset record to a JSON-serializable mapping."""
         return asdict(self)
 
 
 def _clamp(value: float, lower: float, upper: float) -> float:
+    """Clamp a floating-point value into an inclusive range."""
     return max(lower, min(upper, value))
 
 
+# ---------------------------------------------------------------------------
+# Input loading and normalization helpers
+# ---------------------------------------------------------------------------
 def _read_image(path: Path) -> np.ndarray:
+    """Read an image from disk using cv2 while preserving channel depth."""
     data = np.fromfile(str(path), dtype=np.uint8)
     image = cv2.imdecode(data, cv2.IMREAD_UNCHANGED)
     if image is None:
@@ -65,6 +89,7 @@ def _read_image(path: Path) -> np.ndarray:
 
 
 def _write_image(path: Path, image: np.ndarray) -> None:
+    """Write an image to disk using extension-based cv2 encoding."""
     path.parent.mkdir(parents=True, exist_ok=True)
     extension = path.suffix.lower() or ".png"
     ok, encoded = cv2.imencode(extension, image)
@@ -74,6 +99,7 @@ def _write_image(path: Path, image: np.ndarray) -> None:
 
 
 def _to_bgr(image: np.ndarray) -> np.ndarray:
+    """Normalize source image into 3-channel BGR for consistent processing."""
     if image.ndim == 2:
         return cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
     if image.shape[2] == 3:
@@ -88,6 +114,7 @@ def _to_bgr(image: np.ndarray) -> np.ndarray:
 
 
 def _extract_numeric_token(name: str) -> int | None:
+    """Extract the last integer token from a filename stem."""
     matches = re.findall(r"\d+", name)
     if not matches:
         return None
@@ -95,6 +122,7 @@ def _extract_numeric_token(name: str) -> int | None:
 
 
 def _parse_exif_datetime(raw: Any) -> datetime | None:
+    """Parse EXIF datetime strings used by common screenshot tools/cameras."""
     if raw is None:
         return None
     if isinstance(raw, bytes):
@@ -113,6 +141,7 @@ def _parse_exif_datetime(raw: Any) -> datetime | None:
 
 
 def _extract_exif_datetime(path: Path) -> datetime | None:
+    """Read DateTimeOriginal/DateTime from EXIF, if available."""
     try:
         with Image.open(path) as img:
             exif = img.getexif()
@@ -125,6 +154,7 @@ def _extract_exif_datetime(path: Path) -> datetime | None:
 
 
 def sort_image_paths(paths: Sequence[Path]) -> list[Path]:
+    """Sort images deterministically: numeric token, then EXIF, then name."""
     records: list[tuple[tuple[Any, ...], Path]] = []
     for path in paths:
         number = _extract_numeric_token(path.stem)
@@ -142,6 +172,7 @@ def sort_image_paths(paths: Sequence[Path]) -> list[Path]:
 
 
 def _center_or_top_crop(image: np.ndarray, target_w: int, target_h: int, anchor: str) -> np.ndarray:
+    """Crop to a shared size without scaling; anchor can be center or top."""
     h, w = image.shape[:2]
     if target_w > w or target_h > h:
         raise ValueError("Target crop cannot exceed source dimensions.")
@@ -154,6 +185,7 @@ def _center_or_top_crop(image: np.ndarray, target_w: int, target_h: int, anchor:
 
 
 def _band_similarity(a: np.ndarray, b: np.ndarray) -> float:
+    """Return simple normalized inverse-difference similarity in [0, 1]."""
     diff = np.mean(np.abs(a.astype(np.float32) - b.astype(np.float32)))
     return float(1.0 - diff / 255.0)
 
@@ -165,6 +197,7 @@ def _detect_consistent_band(
     max_band: int,
     similarity_threshold: float,
 ) -> int:
+    """Detect top/bottom band height that stays mostly static across frames."""
     if len(grays) < 2:
         return 0
     h = grays[0].shape[0]
@@ -192,9 +225,11 @@ def _detect_consistent_band(
 
 
 def _prepare_images(config: StitchConfig) -> tuple[list[Path], list[np.ndarray], int]:
+    """Load, sort, normalize, and optionally top-crop static status/header band."""
     if not config.input_dir.exists():
         raise ValueError(f"Input directory does not exist: {config.input_dir}")
     output_path = config.output_path.resolve()
+    # Avoid ingesting the output image from a prior run when input/output share a folder.
     files = [
         p
         for p in config.input_dir.iterdir()
@@ -204,6 +239,7 @@ def _prepare_images(config: StitchConfig) -> tuple[list[Path], list[np.ndarray],
         raise ValueError("Need at least 2 PNG/JPEG/BMP files.")
     ordered = sort_image_paths(files)
     images = [_to_bgr(_read_image(path)) for path in ordered]
+    # Normalize by cropping (not scaling) to preserve native pixel content for matching.
     target_w = min(img.shape[1] for img in images)
     target_h = min(img.shape[0] for img in images)
     normalized = [
@@ -218,11 +254,13 @@ def _prepare_images(config: StitchConfig) -> tuple[list[Path], list[np.ndarray],
         similarity_threshold=config.static_top_similarity,
     )
     if static_top > 0:
+        # If a top region is highly static across the sequence, remove it globally.
         normalized = [image[static_top:, :, :].copy() for image in normalized]
     return ordered, normalized, static_top
 
 
 def _build_match_mask(images: Sequence[np.ndarray], config: StitchConfig) -> tuple[np.ndarray, dict[str, int]]:
+    """Create a binary mask that removes sticky bars and likely scrollbar region."""
     h, w = images[0].shape[:2]
     grays = [cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) for image in images]
     top_sticky = _detect_consistent_band(
@@ -237,6 +275,7 @@ def _build_match_mask(images: Sequence[np.ndarray], config: StitchConfig) -> tup
         max_band=min(120, h // 3),
         similarity_threshold=config.sticky_similarity,
     )
+    # 255 means "usable for matching"; 0 means "excluded from matching."
     mask = np.full((h, w), 255, dtype=np.uint8)
     if top_sticky > 0:
         mask[:top_sticky, :] = 0
@@ -253,6 +292,9 @@ def _build_match_mask(images: Sequence[np.ndarray], config: StitchConfig) -> tup
     return mask, metadata
 
 
+# ---------------------------------------------------------------------------
+# Duplicate-frame detection helpers
+# ---------------------------------------------------------------------------
 def _best_small_shift_similarity(
     gray_a: np.ndarray,
     gray_b: np.ndarray,
@@ -261,6 +303,7 @@ def _best_small_shift_similarity(
     max_dy: int,
     max_dx: int,
 ) -> tuple[int, int, float] | None:
+    """Estimate best tiny-shift similarity used for duplicate-frame detection."""
     h, w = gray_a.shape
     max_dy = int(max(0, min(max_dy, h - 2)))
     max_dx = int(max(0, min(max_dx, 8, w // 4)))
@@ -270,10 +313,12 @@ def _best_small_shift_similarity(
     best_dx = 0
     best_dy = 0
     for dy in range(0, max_dy + 1):
+        # dy=0 checks literal duplicates; dy>0 allows tiny scroll jitter duplicates.
         overlap_h = h - dy
         if overlap_h <= 1:
             continue
         for dx in range(-max_dx, max_dx + 1):
+            # Compute overlap bounds for A and B at this candidate translation.
             x0_a = max(0, dx)
             x1_a = min(w, w + dx)
             if x1_a <= x0_a:
@@ -292,6 +337,7 @@ def _best_small_shift_similarity(
             count = int(np.count_nonzero(valid))
             if count < min_pixels:
                 continue
+            # Difference metric is intentionally simple/fast for many pair checks.
             diff = (
                 float(np.mean(np.abs(patch_a[valid].astype(np.float32) - patch_b[valid].astype(np.float32)))) / 255.0
             )
@@ -311,6 +357,11 @@ def _collapse_duplicate_frames(
     mask: np.ndarray,
     config: StitchConfig,
 ) -> tuple[list[Path], list[np.ndarray], dict[str, Any]]:
+    """Drop earlier frames in near-duplicate runs while keeping the latest sample.
+
+    The goal is to avoid stitching several captures of essentially the same view
+    (or tiny scroll jitter) and preserve the last frame before real progression.
+    """
     if not files:
         return [], [], {"enabled": True, "source_count": 0, "kept_count": 0, "dropped_count": 0}
 
@@ -330,6 +381,8 @@ def _collapse_duplicate_frames(
         if estimate is None:
             continue
         _, dy, similarity = estimate
+        # For tiny dy we allow a slightly lower threshold to account for
+        # capture/compression jitter in rapid-fire screenshot tools.
         tiny_dy = max(2, config.dedupe_max_dy // 5)
         small_dy = max(4, config.dedupe_max_dy // 2)
         if dy <= tiny_dy:
@@ -361,7 +414,11 @@ def _collapse_duplicate_frames(
     return kept_files, kept_images, metadata
 
 
+# ---------------------------------------------------------------------------
+# Alignment scoring and search primitives
+# ---------------------------------------------------------------------------
 def _gradient(gray: np.ndarray) -> np.ndarray:
+    """Compute normalized gradient magnitude used by NCC/phase matching."""
     gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
     gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
     mag = cv2.magnitude(gx, gy)
@@ -379,6 +436,7 @@ def _masked_ncc_score(
     dy: int,
     min_pixels: int,
 ) -> float:
+    """Score overlap similarity with masked normalized cross-correlation."""
     h, w = grad_a.shape
     if dy <= 0 or dy >= h or abs(dx) >= w:
         return -1.0
@@ -389,6 +447,7 @@ def _masked_ncc_score(
     overlap_h = h - dy
     if overlap_h <= 1:
         return -1.0
+    # Translate x-overlap windows for both images so compared patches are aligned.
     x0_b = max(0, -dx)
     x1_b = x0_b + (x1_a - x0_a)
     patch_a = grad_a[dy:h, x0_a:x1_a]
@@ -399,6 +458,7 @@ def _masked_ncc_score(
     count = int(np.count_nonzero(valid))
     if count < min_pixels:
         return -1.0
+    # NCC after de-meaning gives illumination-robust structural similarity.
     va = patch_a[valid].astype(np.float32)
     vb = patch_b[valid].astype(np.float32)
     va -= float(np.mean(va))
@@ -424,6 +484,7 @@ def _search_ncc(
     min_pixels: int,
     dy_step: int = 1,
 ) -> tuple[int, int, float, float] | None:
+    """Search local dx/dy window and return best + second-best NCC results."""
     dy_start = max(min_dy, dy_center - dy_radius)
     dy_end = min(max_dy, dy_center + dy_radius)
     if dy_start > dy_end:
@@ -436,6 +497,7 @@ def _search_ncc(
     second_best = -1.0
     best_dx = dx_center
     best_dy = dy_center
+    # Keep both best and runner-up scores so caller can estimate peak sharpness.
     for dy in range(dy_start, dy_end + 1, max(1, dy_step)):
         for dx in range(dx_start, dx_end + 1):
             score = _masked_ncc_score(grad_a, grad_b, mask, dx=dx, dy=dy, min_pixels=min_pixels)
@@ -461,6 +523,7 @@ def _global_ncc_search(
     min_pixels: int,
     dy_step: int = 2,
 ) -> tuple[int, int, float, float] | None:
+    """Run broad NCC scan across plausible dy range around center."""
     center_dy = (min_dy + max_dy) // 2
     radius = max(1, (max_dy - min_dy) // 2)
     return _search_ncc(
@@ -488,12 +551,14 @@ def _phase_seed(
     max_dy: int,
     max_dx: int,
 ) -> tuple[int, int, float]:
+    """Get coarse dx/dy seed from phase correlation over overlap bands."""
     h, _ = grad_a.shape
     band = min(max(20, int(h * 0.3)), h - 1)
     a = grad_a[h - band :, :]
     b = grad_b[:band, :]
     valid = ((mask[h - band :, :] > 0) & (mask[:band, :] > 0)).astype(np.float32)
     if float(np.mean(valid)) < 0.05:
+        # Fall back to a conservative seed if overlap mask is mostly excluded.
         return 0, max(min_dy, h - band), 0.0
     shift, response = cv2.phaseCorrelate((a * valid).astype(np.float32), (b * valid).astype(np.float32))
     dx = int(round(_clamp(float(shift[0]), -max_dx, max_dx)))
@@ -510,6 +575,7 @@ def _orb_seed(
     max_dy: int,
     max_dx: int,
 ) -> tuple[int, int, float] | None:
+    """Estimate translation from ORB keypoints + RANSAC as robust fallback."""
     h, _ = gray_a.shape
     region_a = gray_a[h // 2 :, :]
     region_b = gray_b[: h // 2, :]
@@ -545,6 +611,9 @@ def _orb_seed(
     return dx, dy, inlier_ratio
 
 
+# ---------------------------------------------------------------------------
+# Pair alignment orchestration + placement stabilization
+# ---------------------------------------------------------------------------
 def _align_pair(
     image_a: np.ndarray,
     image_b: np.ndarray,
@@ -552,6 +621,14 @@ def _align_pair(
     config: StitchConfig,
     pair_index: int,
 ) -> PairOffset:
+    """Align two adjacent frames and return best dx/dy with confidence.
+
+    Strategy:
+    1) phase-correlation seed on downscaled gradients,
+    2) local NCC refinement,
+    3) ORB+RANSAC fallback,
+    4) brute-force NCC fallback.
+    """
     gray_a = cv2.cvtColor(image_a, cv2.COLOR_BGR2GRAY)
     gray_b = cv2.cvtColor(image_b, cv2.COLOR_BGR2GRAY)
     grad_a = _gradient(gray_a)
@@ -573,6 +650,7 @@ def _align_pair(
     max_dx_s = max(1, int(config.max_dx * scale))
     min_pixels_s = max(200, int(h_s * w_s * 0.002))
 
+    # Coarse pass on downscaled tensors to cheaply constrain the search window.
     seed_dx_s, seed_dy_s, phase_response = _phase_seed(
         grad_a_s,
         grad_b_s,
@@ -616,6 +694,7 @@ def _align_pair(
     max_dy = min(h_full - 1, int(config.max_dy_ratio * h_full))
     min_pixels_full = max(2000, int(grad_a.size * 0.0025))
 
+    # Fine local refinement around the coarse seed at full resolution.
     fine = _search_ncc(
         grad_a,
         grad_b,
@@ -646,6 +725,7 @@ def _align_pair(
         or abs(dx) > config.max_dx
     )
     if low_conf:
+        # First fallback: feature matching tends to survive difficult content.
         orb = _orb_seed(
             gray_a,
             gray_b,
@@ -690,6 +770,7 @@ def _align_pair(
             or abs(dx) > config.max_dx
         )
         if still_low:
+            # Final fallback: brute-force NCC over a constrained horizontal window.
             brute_max_dx_s = max(1, min(max_dx_s, max(2, max_dx_s // 3)))
             brute = _global_ncc_search(
                 grad_a_s,
@@ -713,6 +794,7 @@ def _align_pair(
 
     return PairOffset(
         pair=pair_index,
+        # When horizontal lock is enabled, intentionally force dx=0 regardless of solver estimate.
         dx=0 if config.max_dx <= 0 else int(dx),
         dy=int(dy),
         method=f"{method}_dx_locked" if config.max_dx <= 0 else method,
@@ -722,6 +804,7 @@ def _align_pair(
 
 
 def _placements_from_offsets(offsets: Sequence[PairOffset]) -> list[tuple[int, int]]:
+    """Convert pairwise offsets into cumulative global placement coordinates."""
     placements: list[tuple[int, int]] = [(0, 0)]
     x = 0
     y = 0
@@ -729,12 +812,14 @@ def _placements_from_offsets(offsets: Sequence[PairOffset]) -> list[tuple[int, i
         x += int(offset.dx)
         y += int(offset.dy)
         placements.append((x, y))
+    # Normalize to non-negative coordinates so (0, 0) is canvas top-left.
     min_x = min(x for x, _ in placements)
     min_y = min(y for _, y in placements)
     return [(x - min_x, y - min_y) for x, y in placements]
 
 
 def _stabilize_low_confidence_dx(offsets: Sequence[PairOffset], config: StitchConfig) -> None:
+    """Nudge weak dx estimates toward robust consensus to avoid lateral jitter."""
     if not offsets:
         return
     reference_candidates = [
@@ -744,12 +829,14 @@ def _stabilize_low_confidence_dx(offsets: Sequence[PairOffset], config: StitchCo
     reference_dx = int(round(float(np.median(reference_candidates)))) if reference_candidates else 0
     for offset in offsets:
         max_delta = 2 if has_reference else config.stabilize_dx_delta
+        # Only alter low-confidence offsets when they materially disagree with reference.
         if offset.confidence < config.stabilize_dx_confidence and abs(offset.dx - reference_dx) >= max_delta:
             offset.dx = reference_dx
             offset.method = f"{offset.method}_dx_stabilized"
 
 
 def _blend_rows(dst: np.ndarray, src: np.ndarray, mask: np.ndarray, alpha: float) -> None:
+    """Blend one row into destination while honoring already-filled pixels."""
     if np.any(mask):
         dst[mask] = (
             dst[mask].astype(np.float32) * (1.0 - alpha) + src[mask].astype(np.float32) * alpha
@@ -757,6 +844,9 @@ def _blend_rows(dst: np.ndarray, src: np.ndarray, mask: np.ndarray, alpha: float
     dst[~mask] = src[~mask]
 
 
+# ---------------------------------------------------------------------------
+# Composition + debug artifact writing
+# ---------------------------------------------------------------------------
 def _compose_panorama(
     images: Sequence[np.ndarray],
     placements: Sequence[tuple[int, int]],
@@ -764,6 +854,7 @@ def _compose_panorama(
     config: StitchConfig,
     footer_trim_px: int = 0,
 ) -> tuple[np.ndarray, list[int]]:
+    """Compose full canvas from placements with overlap handling and footer trim."""
     h, w = images[0].shape[:2]
     canvas_w = max(x + w for x, _ in placements)
     canvas_h = max(y + h for _, y in placements)
@@ -777,12 +868,14 @@ def _compose_panorama(
         overlap = 0
         crop_top = 0
         blend_needed = False
+        # Trim sticky footer from all but final frame to avoid repeated bottom bars.
         trim_bottom = footer_trim_px if idx < image_count - 1 else 0
         prev_trim_bottom = footer_trim_px if idx > 0 else 0
         if idx > 0:
             prev = offsets[idx - 1]
             overlap = max(0, h - int(prev.dy))
             if overlap > 0:
+                # Confident seams favor hard crop; uncertain seams keep blend path.
                 base_crop = overlap
                 if prev.confidence >= config.high_confidence_crop:
                     base_crop = overlap
@@ -803,6 +896,7 @@ def _compose_panorama(
         roi_filled = filled[y0:y1, x0:x1]
 
         if blend_needed and config.feather > 0:
+            # Feather only a small leading band to suppress hard seam artifacts.
             blend_h = min(config.feather, src.shape[0])
             for row in range(blend_h):
                 alpha = (row + 1) / float(blend_h)
@@ -821,12 +915,14 @@ def _write_pair_previews(
     images: Sequence[np.ndarray],
     offsets: Sequence[PairOffset],
 ) -> None:
+    """Write side-by-side pair diagnostics (A, B, and blended overlap)."""
     for idx, offset in enumerate(offsets):
         a = images[idx]
         b = images[idx + 1]
         h, w = a.shape[:2]
         overlap = max(0, h - offset.dy)
         if overlap > 10:
+            # Show A-tail, B-head, and alpha blend to quickly inspect seam quality.
             x0_a = max(0, offset.dx)
             x0_b = max(0, -offset.dx)
             width = min(w - x0_a, w - x0_b)
@@ -846,6 +942,7 @@ def _write_placement_preview(
     placements: Sequence[tuple[int, int]],
     image_shape: tuple[int, int],
 ) -> None:
+    """Render frame rectangles/indices on a canvas for placement debugging."""
     h, w = image_shape
     canvas_w = max(x + w for x, _ in placements)
     canvas_h = max(y + h for _, y in placements)
@@ -858,6 +955,7 @@ def _write_placement_preview(
 
 
 def _write_seam_previews(debug_dir: Path, stitched: np.ndarray, seams: Sequence[int]) -> None:
+    """Export narrow stitched bands around each seam position."""
     for idx, seam in enumerate(seams[1:], start=1):
         y0 = max(0, seam - 48)
         y1 = min(stitched.shape[0], seam + 48)
@@ -877,6 +975,7 @@ def _write_debug(
     stitched: np.ndarray,
     seams: Sequence[int],
 ) -> None:
+    """Write all debug assets in one place for triage and tuning."""
     debug_dir.mkdir(parents=True, exist_ok=True)
     _write_image(debug_dir / "mask.png", cv2.cvtColor(mask, cv2.COLOR_GRAY2BGR))
     _write_pair_previews(debug_dir, images, offsets)
@@ -885,14 +984,24 @@ def _write_debug(
 
 
 def _json_dump(path: Path, payload: dict[str, Any]) -> None:
+    """Write pretty-printed JSON metadata payload."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8") as handle:
         json.dump(payload, handle, indent=2)
 
 
+# ---------------------------------------------------------------------------
+# Public entrypoint
+# ---------------------------------------------------------------------------
 def stitch(config: StitchConfig) -> dict[str, Any]:
+    """Execute end-to-end stitching and return metadata payload.
+
+    Output metadata includes source/kept frame lists, dedupe decisions,
+    per-pair offsets, global placements, and composition decisions.
+    """
     source_files, images, static_top_crop = _prepare_images(config)
     mask, mask_meta = _build_match_mask(images, config)
+    # "source_files" are all normalized inputs; "input_files" are dedupe-kept inputs.
     files, images, dedupe_meta = _collapse_duplicate_frames(source_files, images, mask, config)
     offsets: list[PairOffset] = []
     for idx in range(len(images) - 1):
