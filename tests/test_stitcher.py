@@ -8,7 +8,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from stitcher.cli import build_parser
+from stitcher.cli import _resolve_default_paths, build_parser
 from stitcher.core import StitchConfig, sort_image_paths, stitch
 
 
@@ -40,12 +40,27 @@ class CLITests(unittest.TestCase):
     def test_parser_defaults_lock_horizontal_shift(self) -> None:
         parser = build_parser()
         args = parser.parse_args(["."])
+        self.assertIsNone(args.output)
+        self.assertIsNone(args.offsets)
+        self.assertIsNone(args.debug_dir)
         self.assertEqual(args.max_dx, 0)
         self.assertEqual(args.min_dy, 20)
         self.assertAlmostEqual(args.downscale, 0.5)
         self.assertEqual(args.feather, 8)
         self.assertEqual(args.dedupe_max_dy, 40)
         self.assertAlmostEqual(args.dedupe_similarity, 0.992)
+
+    def test_default_paths_resolve_from_input_dir(self) -> None:
+        input_dir = Path(r"C:\captures\grabs")
+        output, offsets, debug_dir = _resolve_default_paths(
+            input_dir=input_dir,
+            output=None,
+            offsets=None,
+            debug_dir=None,
+        )
+        self.assertEqual(output, input_dir / "stitched.png")
+        self.assertEqual(offsets, input_dir / "offsets.json")
+        self.assertEqual(debug_dir, input_dir / "debug")
 
 
 class InputValidationTests(unittest.TestCase):

@@ -11,7 +11,7 @@ python -m pip install -r requirements.txt
 ## Run
 
 ```powershell
-python stitch.py . --output stitched.png --offsets offsets.json --debug-dir debug
+python stitch.py "C:\path\to\your\bmp-folder"
 ```
 
 ## Important options
@@ -27,6 +27,6 @@ python stitch.py . --output stitched.png --offsets offsets.json --debug-dir debu
 
 ## Outputs
 
-- `stitched.png`: final panorama.
-- `offsets.json`: pairwise `(dx, dy)` plus method/confidence.
-- `debug/` (optional): mask, pair previews, placement preview, seam previews.
+- `<input_dir>\stitched.png`: final panorama (default output path).
+- `<input_dir>\offsets.json`: pairwise `(dx, dy)` plus method/confidence (default offsets path).
+- `<input_dir>\debug\`: mask, pair previews, placement preview, seam previews (default debug path).

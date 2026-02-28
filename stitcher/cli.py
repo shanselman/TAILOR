@@ -6,6 +6,18 @@ from pathlib import Path
 from .core import StitchConfig, stitch
 
 
+def _resolve_default_paths(
+    input_dir: Path,
+    output: Path | None,
+    offsets: Path | None,
+    debug_dir: Path | None,
+) -> tuple[Path, Path, Path | None]:
+    output_path = output if output is not None else input_dir / "stitched.png"
+    offsets_path = offsets if offsets is not None else input_dir / "offsets.json"
+    debug_path = debug_dir if debug_dir is not None else input_dir / "debug"
+    return output_path, offsets_path, debug_path
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Stitch vertically scrolled PNG/JPEG/BMP screenshots into one panorama."
@@ -14,20 +26,20 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--output",
         type=Path,
-        default=Path("stitched.png"),
-        help="Output panorama path (default: stitched.png).",
+        default=None,
+        help="Output panorama path (default: <input_dir>\\stitched.png).",
     )
     parser.add_argument(
         "--offsets",
         type=Path,
-        default=Path("offsets.json"),
-        help="Offset metadata JSON path (default: offsets.json).",
+        default=None,
+        help="Offset metadata JSON path (default: <input_dir>\\offsets.json).",
     )
     parser.add_argument(
         "--debug-dir",
         type=Path,
         default=None,
-        help="Optional debug artifacts directory.",
+        help="Debug artifacts directory (default: <input_dir>\\debug).",
     )
     parser.add_argument(
         "--crop-anchor",
@@ -99,11 +111,17 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    output_path, offsets_path, debug_dir = _resolve_default_paths(
+        input_dir=args.input_dir,
+        output=args.output,
+        offsets=args.offsets,
+        debug_dir=args.debug_dir,
+    )
     config = StitchConfig(
         input_dir=args.input_dir,
-        output_path=args.output,
-        offsets_path=args.offsets,
-        debug_dir=args.debug_dir,
+        output_path=output_path,
+        offsets_path=offsets_path,
+        debug_dir=debug_dir,
         crop_anchor=args.crop_anchor,
         downscale=args.downscale,
         min_dy=args.min_dy,
